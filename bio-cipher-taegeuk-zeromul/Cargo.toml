@@ -1,0 +1,21 @@
+[package]
+name = "bio-cipher-taegeuk-zeromul"
+version = "0.1.0"
+edition = "2024"
+authors = ["<aijungeum.com><aijungeum@gmail.com>"]
+license = "MIT"
+repository = "https://github.com/aijungeum/bio-cipher-taegeuk-zeromul"
+description = "Encrypted-in-memory, multiplication-free (Zero-MUL) genomic analysis and de novo drug design engine based on Taegeuk Dual-Radix arithmetic."
+
+[dependencies]
+rayon = "1.12.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+# --release를 빼고 cargo run을 쳐도 SIMD 인라이닝과 최적화가 적용되도록 설정
+[profile.dev]
+opt-level = 3
