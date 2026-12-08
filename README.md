@@ -2,7 +2,8 @@
 
 * **Author:** KYG (`aijungeum@gmail.com`)
 * **Research:** [AiJungEum Research](https://aijungeum.com)
-* **Papers:** [한국어 논문 (`PAPER.md`)](./PAPER.md) | [English Paper (`PAPER_EN.md`)](./PAPER_EN.md)
+* **Papers:** [한국어 논문](./PAPER.md) | [English Paper](./PAPER_EN.md)
+* **Date:** December 8, 2026
 
 ---
 
