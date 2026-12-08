@@ -1,3 +1,7 @@
+## bio-cipher-taegeuk-zeromul
+
+--- 
+
 **Encrypted-in-memory, multiplication-free (`Zero-MUL`) genomic analysis and multi-target *de novo* drug reverse-design engine powered by Taegeuk Dual-Radix (`16⁴ × 3³`) arithmetic, `2.25 (9/4)` boundary dynamics, and Unified Memory (UMA) Zero-Copy acceleration.**
 
 * **Author:** KYG (`aijungeum@gmail.com`)
