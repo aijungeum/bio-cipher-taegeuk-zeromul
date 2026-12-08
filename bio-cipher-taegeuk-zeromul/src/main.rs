@@ -671,7 +671,6 @@ mod tests {
             assert_eq!(scalar_res, gpu_res, "GPU 연산 결과 불일치!");
 
             // 4. CPU SIMD + GPU 하이브리드 동시 가속 (GPU 75% + CPU SIMD 25%)
-            // 4. CPU SIMD + GPU 하이브리드 동시 가속 (GPU 75% + CPU SIMD 25%)
             let t4 = std::time::Instant::now();
             let hybrid_res =
                 eval_batch_hybrid_simd_gpu(&gpu, &blocks, &on_w, &off_w, &admet_w, TEST_KEY, 75);
