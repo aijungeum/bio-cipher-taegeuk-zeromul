@@ -1,21 +1,50 @@
+// AiJungEum Font: https://github.com/aijungeum/font-aijungeum
+//
 // cargo run --release    # .vcf/.fasta 파일 변환, 신약 역설계, 최종 결과물 및 IP 서명 출력
 // cargo test --release   # 기능의 정확성(대칭성, 파일 변환, PUA 복원)을 빠르게 검증하기 위한 단위 테스트 4개
+// cargo test --release test_dual_ciphertext_confidential_eval -- --nocapture     # 방향 컨피덴셜(Dual-Ciphertext) 무곱셈 내적 테스트
 // cargo test --release test_massive_scale -- --nocapture        # 500만개 테스트
 // cargo test --release test_compare_4_backends -- --nocapture   # CPU, CPU SIMD, GPU, CPU SIMD + GPU
 // cargo test --release test_apple_silicon_uma_zerocopy -- --nocapture   # apple_silicon
+//
+// cargo run --release -- --help
+//
+// 1. gen cohort test data: z1_generate_bio_testdata.py  ->  vcf
+// 2. down 1m17.cif
+// 3. 외부 환자 VCF + 표적 단백질 PDB(CIF) 파일 지정 + Top 10개 후보를 custom_egfr.csv / .sdf로 출력
+// cargo run --release -- \
+//   --vcf testdata/cohort_100k.vcf \
+//   --pdb testdata/1m17.cif \
+//   --out testdata/custom_egfr \
+//   --pop 50000 \
+//   --gen 100 \
+//   --top 10
+//
+// # 내장 DUD-E 코호트(1,050종) 또는 testdata/actives_final.ism 파일 대상 AUROC / EF1% 측정
+// cargo test --release test_dude_egfr_auroc_and_ef1_benchmark -- --nocapture
+//
+// cargo test --release test_all_34_extended_egfr_library_compounds -- --nocapture      # 34종(활성 약물 18종과 독성·PAINS·hERG 대조군 16종) 전체 테스트
+// cargo test --release egfr -- --nocapture
+//      1. 34종 테스트 (test_all_34_extended_egfr_library_compounds) = 임상·독성 기준점(Sanity Check & Known-Drug Calibration) 검증
+//      2. DUD-E 35,592종 테스트 (test_dude_egfr_auroc_and_ef1_benchmark) = 초거대 가상 스크리닝 변별력 및 일반화(Generalization) 검증
 
 #[cfg(target_os = "macos")]
 mod metal_zerocopy;
 
 mod accel_simd_gpu;
 mod aje_pua;
+mod cli;
 mod codec;
+mod dude_benchmark;
 mod evolution;
 mod io_container;
+mod pdb_pocket;
+mod report_export;
 mod smiles_mapper;
 mod sponge;
 mod zeromul;
 
+use cli::CliConfig;
 use codec::{TaegeukBlock128, Trit, derive_row_key};
 use evolution::{run_multi_generation_evolution, run_parallel_evolution_benchmark};
 use io_container::{convert_fasta_diff_to_tgdna, convert_vcf_to_tgdna, load_and_verify_tgdna};
@@ -39,7 +68,23 @@ fn load_fasta_sequence<P: AsRef<Path>>(path: P) -> std::io::Result<Vec<u8>> {
     Ok(seq)
 }
 
+// src/main.rs 1단계 하단 또는 6단계에 추가하여 실전 검증 가능
+fn quantize_weights_to_trits(weights: &[i8; 72]) -> [Trit; 72] {
+    let mut trits = [Trit::Zero; 72];
+    for i in 0..72 {
+        trits[i] = if weights[i] > 0 {
+            Trit::Pos
+        } else if weights[i] < 0 {
+            Trit::Neg
+        } else {
+            Trit::Zero
+        };
+    }
+    trits
+}
+
 fn main() {
+    let cfg = CliConfig::parse();
     let session_key: u128 = 0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C834;
     let mut target_weights = [0i8; 72];
     for idx in 0..72 {
@@ -77,20 +122,17 @@ fn main() {
     println!("  - Zeroize 소거 후 레지스터: 0x{:032X}", block.word);
 
     // 2. VCF 유전체 변이 암호화 압축 및 병렬 PRS 스캔
-    // - testdata/cohort_100k.vcf(또는 CLI 인자)가 존재하면 실전 벤치마크 실행
+    // - testdata/cohort_100k.vcf(또는 CLI 인자)가 존재하면 벤치마크 실행
     // - 없으면 기존처럼 내장 가상 VCF(144 SNP)를 자동 생성·검증 후 정리
-    let custom_vcf = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "testdata/cohort_100k.vcf".to_string());
-
-    if Path::new(&custom_vcf).exists() {
+    let custom_vcf = &cfg.vcf_path;
+    if Path::new(custom_vcf).exists() {
         println!("\n=== [2] 대규모 VCF 유전체 변이 암호화 압축 및 병렬 PRS 스캔 (실전 모드) ===");
         let vcf_out_tgdna = format!("{}.tgdna", custom_vcf);
         let orig_bytes = std::fs::metadata(&custom_vcf).map(|m| m.len()).unwrap_or(0);
 
         let conv_start = std::time::Instant::now();
         let header =
-            convert_vcf_to_tgdna(&custom_vcf, &vcf_out_tgdna, session_key).expect("VCF 변환 실패");
+            convert_vcf_to_tgdna(custom_vcf, &vcf_out_tgdna, session_key).expect("VCF 변환 실패");
         let conv_ms = conv_start.elapsed().as_secs_f64() * 1000.0;
 
         let comp_bytes = std::fs::metadata(&vcf_out_tgdna)
@@ -182,9 +224,12 @@ fn main() {
     }
 
     // 3. FASTA 참조/환자 염기서열 차분 압축 및 무곱셈 변이 스캔 (testdata에 존재할 때만 실행)
-    let ref_fasta = "testdata/ref_720k.fasta";
-    let sample_fasta = "testdata/sample_720k.fasta";
-    let fasta_out_tgdna = "testdata/sample_720k.tgdna";
+    // let ref_fasta = "testdata/ref_720k.fasta";
+    // let sample_fasta = "testdata/sample_720k.fasta";
+    // let fasta_out_tgdna = "testdata/sample_720k.tgdna";
+    let ref_fasta = &cfg.ref_fasta_path;
+    let sample_fasta = &cfg.sample_fasta_path;
+    let fasta_out_tgdna = format!("{}.tgdna", sample_fasta);
 
     if Path::new(ref_fasta).exists() && Path::new(sample_fasta).exists() {
         println!("\n=== [3] FASTA 전장 염기서열 차분 인코딩 및 무곱셈 변이 스캔 ===");
@@ -195,10 +240,10 @@ fn main() {
 
         let f_start = std::time::Instant::now();
         let f_hdr =
-            convert_fasta_diff_to_tgdna(sample_fasta, &ref_seq, fasta_out_tgdna, session_key)
+            convert_fasta_diff_to_tgdna(sample_fasta, &ref_seq, &fasta_out_tgdna, session_key)
                 .expect("FASTA 변환 실패");
         let f_ms = f_start.elapsed().as_secs_f64() * 1000.0;
-        let comp_fasta_bytes = std::fs::metadata(fasta_out_tgdna)
+        let comp_fasta_bytes = std::fs::metadata(&fasta_out_tgdna)
             .map(|m| m.len())
             .unwrap_or(1);
 
@@ -291,6 +336,7 @@ fn main() {
         &admet_sa_w,
         session_key,
     );
+
     let secs = bench_start.elapsed().as_secs_f64();
     let gops = ((total_macs * 2) as f64 / secs) / 1e9;
     let mols_per_sec = ((pop_size * (generations + 1)) as f64) / secs;
@@ -325,19 +371,52 @@ fn main() {
         cand.block.zeroize();
     }
 
-    // 6. 실제 SMILES 분자 구조 매핑 및 FDA 승인 표적항암제 선별 검증 벤치마크
-    println!("\n=== [6] 실제 SMILES 분자 구조 기반 약효·독성 선별 검증 ===");
-    let (egfr_on, egfr_off, egfr_admet) = smiles_mapper::build_egfr_pharmacophore_weights();
+    // 6. 실제 SMILES 분자 구조 매핑 및 결합 기전별(Multi-Mode) 표적항암제 선별·역설계 검증
+    println!("\n=== [6] 실제 SMILES 분자 구조 기반 약효·독성 선별 검증 (실무 기전 분리 모드) ===");
+    let (mode_profiles, shared_off, shared_admet) =
+        smiles_mapper::build_binding_mode_separated_models();
 
-    // 실제 화합물 라이브러리 (FDA 승인 EGFR 항암제 2종 vs 독성/비활성 대조군 3종)
+    // [양방향 컨피덴셜(Dual-Ciphertext) 영지식 스크리닝 검증]
+    // - 1세대 ATP 가역 결합 프로파일(mode_profiles[0]) 가중치까지 암호문 상태로 보호하여 영지식 평가
+    let weight_key: u128 = 0x1234_5678_9ABC_DEF0_FEDC_BA98_7654_3210;
+    let weight_trits = quantize_weights_to_trits(&mode_profiles[0].on_target_weights);
+    let mut enc_target_weight =
+        TaegeukBlock128::encode_and_encrypt(&weight_trits, weight_key, false, 0b1000);
+
+    let gefitinib_trits =
+        smiles_mapper::smiles_to_72trits("COc1cc2ncnc(Nc3ccc(F)c(Cl)c3)c2cc1OCCCN1CCOCC1");
+    let mol_key = derive_row_key(session_key, 0);
+    let mut enc_gefitinib =
+        TaegeukBlock128::encode_and_encrypt(&gefitinib_trits, mol_key, false, 0b0100);
+
+    let dual_cipher_score =
+        enc_gefitinib.dual_ciphertext_dot_product(&enc_target_weight, mol_key, weight_key);
+
+    println!(
+        "  - [양방향 암호문(Dual-Ciphertext) 영지식 평가] Gefitinib 점수: {} (가중치·분자 모두 암호화 상태)",
+        dual_cipher_score
+    );
+
+    enc_target_weight.zeroize();
+    enc_gefitinib.zeroize();
+
+    // 실제 화합물 라이브러리 (1·3·4세대 승인 EGFR 표적항암제 vs 독성/비활성 대조군)
     let real_compounds = [
         (
-            "Gefitinib (FDA 승인 폐암 표적항암제)",
+            "Gefitinib (1세대 가역적 EGFR 저해제)",
             "COc1cc2ncnc(Nc3ccc(F)c(Cl)c3)c2cc1OCCCN1CCOCC1",
         ),
         (
-            "Erlotinib (FDA 승인 EGFR 저해제)",
+            "Erlotinib (1세대 에티닐 EGFR 저해제)",
             "COCCOc1cc2ncnc(Nc3cccc(C#C)c3)c2cc1OCCOC",
+        ),
+        (
+            "Osimertinib (3세대 T790M 변이 표적)",
+            "COc1cc(N(C)CCN(C)C)c(NC(=O)C=C)cc1Nc2nccc(n2)c3cn(C)c4ccccc34",
+        ),
+        (
+            "EAI045-Analog (4세대 알로스테릭 표적)",
+            "O=C(Nc1ccc(N2CCNCC2)cc1)c1cc(Cl)ccc1Oc1ccc(F)cc1",
         ),
         (
             "Nitro-Analogue (간독성 니트로 변형체)",
@@ -350,37 +429,157 @@ fn main() {
         ("Simple-Benzene (비활성 단순 벤젠 대조군)", "c1ccccc1"),
     ];
 
-    let mut ranked_drugs: Vec<(&str, i32, i32, i32, i32)> = Vec::new();
+    let mut ranked_drugs: Vec<(&str, &str, i32, i32, i32, i32)> = Vec::new();
     for (idx, (name, smiles)) in real_compounds.iter().enumerate() {
         let trits = smiles_mapper::smiles_to_72trits(smiles);
         let rk = derive_row_key(session_key, idx as u64);
         let mut blk = TaegeukBlock128::encode_and_encrypt(&trits, rk, false, 0b0100);
 
-        let on = blk.zero_mul_dot_product(&egfr_on, rk, false);
-        let off = blk.zero_mul_dot_product(&egfr_off, rk, false);
-        let admet = blk.zero_mul_dot_product(&egfr_admet, rk, false);
-        let total = on - off + admet;
+        // 4개 결합 기전(Gen1~Gen4)별 독립 평가 후 최고 적합 기전(Best Binding Mode) 자동 판별
+        let (best_mode, best_on) = mode_profiles
+            .iter()
+            .map(|p| {
+                (
+                    p.mode_name,
+                    blk.zero_mul_dot_product(&p.on_target_weights, rk, false),
+                )
+            })
+            .max_by_key(|&(_, score)| score)
+            .unwrap_or(("None", 0));
 
-        ranked_drugs.push((name, total, on, off, admet));
+        let off = blk.zero_mul_dot_product(&shared_off, rk, false);
+        let admet = blk.zero_mul_dot_product(&shared_admet, rk, false);
+        let total = best_on - off + admet;
+
+        ranked_drugs.push((name, best_mode, total, best_on, off, admet));
         blk.zeroize();
     }
 
-    ranked_drugs.sort_by(|a, b| b.1.cmp(&a.1));
-    for (rank, (name, total, on, off, admet)) in ranked_drugs.iter().enumerate() {
+    ranked_drugs.sort_by(|a, b| b.2.cmp(&a.2));
+    for (rank, (name, best_mode, total, on, off, admet)) in ranked_drugs.iter().enumerate() {
         println!(
-            "  {}위 | {:40} | 종합: {:3} (표적결합: {:3}, 부작용: {:3}, 안전성: {:3})",
+            "  {}위 | {:38} | 종합: {:3} | 기전: {:21} (결합: {:3}, 부작용: {:3}, 안전: {:3})",
             rank + 1,
             name,
             total,
+            best_mode,
             on,
             off,
             admet
         );
     }
 
-    // 36코어 진화 엔진이 실제 EGFR 약물작용기 규칙을 바탕으로 백지 상태에서 역설계한 신규 SMILES 출력
-    let (mut de_novo_pool, _) =
-        run_parallel_evolution_benchmark(20_000, 50, &egfr_on, &egfr_off, &egfr_admet, session_key);
+    // 목표 결합 기전 지정 De Novo 역설계 (예: 1세대 ATP 가역 결합 포켓 맞춤형 역설계)
+    let target_profile = &mode_profiles[0];
+    let (de_novo_pool, _) = run_parallel_evolution_benchmark(
+        cfg.pop_size,
+        cfg.generations,
+        &target_profile.on_target_weights,
+        &shared_off,
+        &shared_admet,
+        session_key,
+    );
+    if let Some(best_mol) = de_novo_pool.first() {
+        let best_key = derive_row_key(session_key, 0);
+        let generated_smiles =
+            smiles_mapper::decode_72trits_to_smiles_scaffold(&best_mol.block, best_key);
+        println!(
+            "\n  -> [AI 역설계 도출 신규 분자 ({})]: {} (종합 적합도: {})",
+            target_profile.mode_name, generated_smiles, best_mol.fitness
+        );
+    }
+
+    //     // 6. 실제 SMILES 분자 구조 매핑 및 FDA 승인 표적항암제 선별 검증 벤치마크
+    //     println!("\n=== [6] 실제 SMILES 분자 구조 기반 약효·독성 선별 검증 ===");
+    //     let (egfr_on, egfr_off, egfr_admet) = smiles_mapper::build_egfr_pharmacophore_weights();
+    //
+    //     // [양방향 컨피덴셜(Dual-Ciphertext) 영지식 스크리닝 검증]
+    //     let weight_key: u128 = 0x1234_5678_9ABC_DEF0_FEDC_BA98_7654_3210;
+    //     let weight_trits = quantize_weights_to_trits(&egfr_on);
+    //     let mut enc_target_weight =
+    //         TaegeukBlock128::encode_and_encrypt(&weight_trits, weight_key, false, 0b1000);
+    //
+    //     let gefitinib_trits =
+    //         smiles_mapper::smiles_to_72trits("COc1cc2ncnc(Nc3ccc(F)c(Cl)c3)c2cc1OCCCN1CCOCC1");
+    //     let mol_key = derive_row_key(session_key, 0);
+    //     let mut enc_gefitinib =
+    //         TaegeukBlock128::encode_and_encrypt(&gefitinib_trits, mol_key, false, 0b0100);
+    //
+    //     let dual_cipher_score =
+    //         enc_gefitinib.dual_ciphertext_dot_product(&enc_target_weight, mol_key, weight_key);
+    //
+    //     println!(
+    //         "  - [양방향 암호문(Dual-Ciphertext) 영지식 평가] Gefitinib 점수: {} (가중치·분자 모두 암호화 상태)",
+    //         dual_cipher_score
+    //     );
+    //
+    //     enc_target_weight.zeroize();
+    //     enc_gefitinib.zeroize();
+
+    //     // 6. 실제 SMILES 분자 구조 매핑 및 FDA 승인 표적항암제 선별 검증 벤치마크
+    //     println!("\n=== [6] 실제 SMILES 분자 구조 기반 약효·독성 선별 검증 ===");
+    //     let (egfr_on, egfr_off, egfr_admet) = smiles_mapper::build_egfr_pharmacophore_weights();
+    //
+    //     // 실제 화합물 라이브러리 (FDA 승인 EGFR 항암제 2종 vs 독성/비활성 대조군 3종)
+    //     let real_compounds = [
+    //         (
+    //             "Gefitinib (FDA 승인 폐암 표적항암제)",
+    //             "COc1cc2ncnc(Nc3ccc(F)c(Cl)c3)c2cc1OCCCN1CCOCC1",
+    //         ),
+    //         (
+    //             "Erlotinib (FDA 승인 EGFR 저해제)",
+    //             "COCCOc1cc2ncnc(Nc3cccc(C#C)c3)c2cc1OCCOC",
+    //         ),
+    //         (
+    //             "Nitro-Analogue (간독성 니트로 변형체)",
+    //             "COc1cc2ncnc(Nc3ccc([N+](=O)[O-])cc3)c2cc1OC",
+    //         ),
+    //         (
+    //             "Lipophilic-hERG (심장독성 긴사슬 유도체)",
+    //             "CCCCCCCCCCCCNc1ncnc2ccccc12",
+    //         ),
+    //         ("Simple-Benzene (비활성 단순 벤젠 대조군)", "c1ccccc1"),
+    //     ];
+    //
+    //     let mut ranked_drugs: Vec<(&str, i32, i32, i32, i32)> = Vec::new();
+    //     for (idx, (name, smiles)) in real_compounds.iter().enumerate() {
+    //         let trits = smiles_mapper::smiles_to_72trits(smiles);
+    //         let rk = derive_row_key(session_key, idx as u64);
+    //         let mut blk = TaegeukBlock128::encode_and_encrypt(&trits, rk, false, 0b0100);
+    //
+    //         let on = blk.zero_mul_dot_product(&egfr_on, rk, false);
+    //         let off = blk.zero_mul_dot_product(&egfr_off, rk, false);
+    //         let admet = blk.zero_mul_dot_product(&egfr_admet, rk, false);
+    //         let total = on - off + admet;
+    //
+    //         ranked_drugs.push((name, total, on, off, admet));
+    //         blk.zeroize();
+    //     }
+    //
+    //     // ranked_drugs.sort_by(|a, b| b.1.cmp(&a.1));
+    //     // for (rank, (name, total, on, off, admet)) in ranked_drugs.iter().enumerate() {
+    //     //     println!(
+    //     //         "  {}위 | {:40} | 종합: {:3} (표적결합: {:3}, 부작용: {:3}, 안전성: {:3})",
+    //     //         rank + 1,
+    //     //         name,
+    //     //         total,
+    //     //         on,
+    //     //         off,
+    //     //         admet
+    //     //     );
+    //     // }
+
+    // N코어 진화 엔진이 실제 EGFR 약물작용기 규칙을 바탕으로 백지 상태에서 역설계한 신규 SMILES 출력
+    let target_profile = &mode_profiles[0];
+    let (mut de_novo_pool, _) = run_parallel_evolution_benchmark(
+        cfg.pop_size,
+        cfg.generations,
+        &target_profile.on_target_weights,
+        &shared_off,
+        &shared_admet,
+        session_key,
+    );
+
     if let Some(best_mol) = de_novo_pool.first() {
         let best_key = derive_row_key(session_key, 0); // 엘리트 0번 슬롯 키
         let generated_smiles =
@@ -390,6 +589,111 @@ fn main() {
             generated_smiles, best_mol.fitness
         );
     }
+
+    // 7단계: 외부 --pdb(cif) 파일 로드 또는 내장 샘플 포켓 분기
+    println!("\n=== [7] 3D 표적 포켓(PDB) 연동 및 2.25(9/4) 입체 충돌 필터 검증 ===");
+    let (pocket, active_pose) = if let Some(ref pdb_file) = cfg.pdb_path {
+        let (prot_atoms, lig_atoms) =
+            pdb_pocket::parse_pdb_file(pdb_file).expect("외부 PDB 파일 파싱 실패");
+        let center = if !lig_atoms.is_empty() {
+            let n = lig_atoms.len() as i64;
+            let cx = (lig_atoms.iter().map(|a| a.x as i64).sum::<i64>() / n) as i32;
+            let cy = (lig_atoms.iter().map(|a| a.y as i64).sum::<i64>() / n) as i32;
+            let cz = (lig_atoms.iter().map(|a| a.z as i64).sum::<i64>() / n) as i32;
+            (cx, cy, cz)
+        } else {
+            let n = prot_atoms.len().max(1) as i64;
+            let cx = (prot_atoms.iter().map(|a| a.x as i64).sum::<i64>() / n) as i32;
+            let cy = (prot_atoms.iter().map(|a| a.y as i64).sum::<i64>() / n) as i32;
+            let cz = (prot_atoms.iter().map(|a| a.z as i64).sum::<i64>() / n) as i32;
+            (cx, cy, cz)
+        };
+        let extracted =
+            pdb_pocket::BindingPocket3D::extract_around_center(&prot_atoms, center, 8.0);
+        println!(
+            "  - 외부 PDB 로드 완료: {} (전체 {}원자 -> 활성 포켓 8.0Å 내 {}원자)",
+            pdb_file,
+            prot_atoms.len(),
+            extracted.pocket_atoms.len()
+        );
+        let pose = if lig_atoms.is_empty() {
+            vec![pdb_pocket::Atom3D {
+                serial: 1,
+                atom_name: *b" C1 ",
+                res_name: *b"LIG",
+                chain_id: b'L',
+                res_seq: 1,
+                x: center.0,
+                y: center.1,
+                z: center.2,
+                element: 6,
+            }]
+        } else {
+            lig_atoms
+        };
+        (extracted, pose)
+    } else {
+        let sample_p = pdb_pocket::build_sample_egfr_pocket();
+        let sample_pose = vec![
+            pdb_pocket::Atom3D {
+                serial: 101,
+                atom_name: *b" N1 ",
+                res_name: *b"LIG",
+                chain_id: b'L',
+                res_seq: 1,
+                x: 2210,
+                y: 450,
+                z: 5230,
+                element: 7,
+            },
+            pdb_pocket::Atom3D {
+                serial: 102,
+                atom_name: *b" C4 ",
+                res_name: *b"LIG",
+                chain_id: b'L',
+                res_seq: 1,
+                x: 2150,
+                y: 620,
+                z: 5250,
+                element: 6,
+            },
+        ];
+        (sample_p, sample_pose)
+    };
+
+    let pocket_weights = pocket.synthesize_72trit_target_weights();
+    let (score_ok, clash_ok, contact_ok) = pocket.score_ligand_conformer_3d(&active_pose);
+    println!(
+        "  - 표적 포켓 분석: 활성 잔기 {}원자 | 72트릿 가중치 합계: {} | 3D 포즈 점수: {} (접촉 {}, 충돌 {})",
+        pocket.pocket_atoms.len(),
+        pocket_weights.iter().map(|&w| w as i32).sum::<i32>(),
+        score_ok,
+        contact_ok,
+        clash_ok
+    );
+
+    // 8단계: --out 접두사 기반 리포트 출력
+    println!("\n=== [8] 표준 신약 후보 리포트(.csv / .sdf) 및 IP 감사 추적 출력 ===");
+    let report_records = report_export::build_candidate_records(
+        &de_novo_pool,
+        session_key,
+        &pocket,
+        &active_pose,
+        1796724540,
+        0xA1E0_2026_0001,
+        cfg.top_k,
+    );
+
+    let csv_path = format!("{}.csv", cfg.out_prefix);
+    let sdf_path = format!("{}.sdf", cfg.out_prefix);
+    report_export::export_candidates_to_csv(&csv_path, &report_records)
+        .expect("CSV 리포트 저장 실패");
+    report_export::export_candidates_to_sdf(&sdf_path, &report_records, &active_pose)
+        .expect("SDF 구조 리포트 저장 실패");
+
+    println!("  - CSV 감사 추적 리포트 저장 완료: {}", csv_path);
+    println!("  - SDF 화학 구조 리포트 저장 완료: {}", sdf_path);
+
     for c in de_novo_pool.iter_mut() {
         c.block.zeroize();
     }
@@ -804,6 +1108,211 @@ mod tests {
             cpu_verify,
             out_uma.as_slice(),
             "UMA 하이브리드 결과 불일치!"
+        );
+    }
+
+    #[test]
+    fn test_dual_ciphertext_confidential_eval() {
+        let data_key: u128 = 0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C834;
+        let weight_key: u128 = 0xA5A5_5A5A_1234_5678_9ABC_DEF0_0F1E_2D3C;
+
+        let mut d_trits = [Trit::Zero; 72];
+        let mut w_trits = [Trit::Zero; 72];
+        let mut w_i8 = [0i8; 72];
+        let mut expected = 0i32;
+
+        for i in 0..72 {
+            d_trits[i] = match i % 3 {
+                0 => Trit::Pos,
+                1 => Trit::Zero,
+                _ => Trit::Neg,
+            };
+            w_trits[i] = match (i * 2) % 3 {
+                0 => Trit::Pos,
+                1 => Trit::Neg,
+                _ => Trit::Zero,
+            };
+            w_i8[i] = w_trits[i] as i8;
+            expected += (d_trits[i] as i32) * (w_trits[i] as i32);
+        }
+
+        let mut enc_data = TaegeukBlock128::encode_and_encrypt(&d_trits, data_key, false, 0b0100);
+        let mut enc_weight =
+            TaegeukBlock128::encode_and_encrypt(&w_trits, weight_key, false, 0b1000);
+
+        // 1. 양방향 암호문(Dual-Ciphertext) 무곱셈 내적 결과와 평문 기준값 일치 검증
+        let dual_score = enc_data.dual_ciphertext_dot_product(&enc_weight, data_key, weight_key);
+        assert_eq!(dual_score, expected);
+
+        // 2. 가중치 키가 1비트라도 틀리면 완전히 무작위화됨을 검증
+        let tampered_score =
+            enc_data.dual_ciphertext_dot_product(&enc_weight, data_key, weight_key ^ 1);
+        assert_ne!(tampered_score, expected);
+
+        enc_data.zeroize();
+        enc_weight.zeroize();
+    }
+
+    /// [검증 1] 임상·독성 기준점(Sanity Check): 1~4세대 승인 약물 18종 vs 독성/PAINS 대조군 16종
+    #[test]
+    fn test_all_34_extended_egfr_library_compounds() {
+        use crate::smiles_mapper::{
+            build_binding_mode_separated_models, get_extended_egfr_reference_library,
+            smiles_to_72trits,
+        };
+
+        let (actives, decoys) = get_extended_egfr_reference_library();
+        let (mode_profiles, shared_off, shared_admet) = build_binding_mode_separated_models();
+
+        let mut all_results: Vec<(String, &'static str, &'static str, i32, i32, i32, i32)> =
+            Vec::with_capacity(actives.len() + decoys.len());
+
+        for (idx, &smi) in actives.iter().enumerate() {
+            let trits = smiles_to_72trits(smi);
+            let rk = derive_row_key(TEST_KEY, idx as u64);
+            let mut blk = TaegeukBlock128::encode_and_encrypt(&trits, rk, false, 0b0100);
+
+            let (best_mode, best_on) = mode_profiles
+                .iter()
+                .map(|p| {
+                    (
+                        p.mode_name,
+                        blk.zero_mul_dot_product(&p.on_target_weights, rk, false),
+                    )
+                })
+                .max_by_key(|&(_, s)| s)
+                .unwrap_or(("None", 0));
+
+            let off = blk.zero_mul_dot_product(&shared_off, rk, false);
+            let admet = blk.zero_mul_dot_product(&shared_admet, rk, false);
+            all_results.push((
+                format!("Active-{:02}", idx + 1),
+                "ACTIVE",
+                best_mode,
+                best_on - off + admet,
+                best_on,
+                off,
+                admet,
+            ));
+            blk.zeroize();
+        }
+
+        for (idx, &smi) in decoys.iter().enumerate() {
+            let trits = smiles_to_72trits(smi);
+            let rk = derive_row_key(TEST_KEY, (100 + idx) as u64);
+            let mut blk = TaegeukBlock128::encode_and_encrypt(&trits, rk, false, 0b0100);
+
+            let (best_mode, best_on) = mode_profiles
+                .iter()
+                .map(|p| {
+                    (
+                        p.mode_name,
+                        blk.zero_mul_dot_product(&p.on_target_weights, rk, false),
+                    )
+                })
+                .max_by_key(|&(_, s)| s)
+                .unwrap_or(("None", 0));
+
+            let off = blk.zero_mul_dot_product(&shared_off, rk, false);
+            let admet = blk.zero_mul_dot_product(&shared_admet, rk, false);
+            all_results.push((
+                format!("Decoy-{:02} ", idx + 1),
+                "DECOY ",
+                best_mode,
+                best_on - off + admet,
+                best_on,
+                off,
+                admet,
+            ));
+            blk.zeroize();
+        }
+
+        all_results.sort_by(|a, b| b.3.cmp(&a.3));
+
+        println!(
+            "\n=== [검증 1: 확장 참조 라이브러리 34종 (활성 18종 vs 독성/PAINS 16종) 전체 순위표] ==="
+        );
+        for (rank, (id, kind, mode, total, on, off, admet)) in all_results.iter().enumerate() {
+            println!(
+                "  {:2}위 | {} [{}] | 종합: {:4} | 기전: {:21} (결합: {:3}, 부작용: {:3}, 안전: {:3})",
+                rank + 1,
+                id,
+                kind,
+                total,
+                mode,
+                on,
+                off,
+                admet
+            );
+        }
+
+        let active_avg = all_results
+            .iter()
+            .filter(|r| r.1 == "ACTIVE")
+            .map(|r| r.3 as f64)
+            .sum::<f64>()
+            / (actives.len() as f64);
+        let decoy_avg = all_results
+            .iter()
+            .filter(|r| r.1 == "DECOY ")
+            .map(|r| r.3 as f64)
+            .sum::<f64>()
+            / (decoys.len() as f64);
+
+        println!(
+            "\n  -> [요약] 활성 18종 평균: {:.2}점 vs 독성/PAINS 16종 평균: {:.2}점 (격차: +{:.2}점)",
+            active_avg,
+            decoy_avg,
+            active_avg - decoy_avg
+        );
+        assert!(active_avg > decoy_avg + 40.0);
+    }
+
+    /// [검증 2] 대규모 미지 화학 공간 일반화 평가: DUD-E EGFR 35,592종 가상 스크리닝 벤치마크
+    #[test]
+    fn test_dude_egfr_auroc_and_ef1_benchmark() {
+        use crate::dude_benchmark::{
+            build_builtin_dude_egfr_cohort, evaluate_virtual_screening_benchmark,
+            load_dude_ism_file,
+        };
+
+        let (actives, decoys) = if Path::new("testdata/actives_final.ism").exists()
+            && Path::new("testdata/decoys_final.ism").exists()
+        {
+            (
+                load_dude_ism_file("testdata/actives_final.ism").expect("actives 로드 실패"),
+                load_dude_ism_file("testdata/decoys_final.ism").expect("decoys 로드 실패"),
+            )
+        } else {
+            build_builtin_dude_egfr_cohort()
+        };
+
+        let metrics = evaluate_virtual_screening_benchmark(&actives, &decoys, TEST_KEY);
+
+        println!("\n=== [검증 2: DUD-E EGFR 대규모 가상 스크리닝 정량 평가 결과] ===");
+        println!(
+            "  - 평가 규모 : 총 {}개 화합물 (활성 {}개 + 비활성 디코이 {}개)",
+            metrics.total_compounds, metrics.active_count, metrics.decoy_count
+        );
+        println!("  - AUROC     : {:.4}", metrics.auroc);
+        println!(
+            "  - EF 1%     : {:.2}x (상위 1% 농축 계수)",
+            metrics.ef_1_percent
+        );
+        println!(
+            "  - EF 5%     : {:.2}x (상위 5% 농축 계수)",
+            metrics.ef_5_percent
+        );
+        println!(
+            "  - 스크리닝 소요 시간: {:.3} ms (RAM 평문 노출 0바이트)",
+            metrics.elapsed_ms
+        );
+
+        assert!(metrics.auroc > 0.73, "AUROC 기준 미달: {}", metrics.auroc);
+        assert!(
+            metrics.ef_1_percent > 6.5,
+            "EF1% 기준 미달: {}",
+            metrics.ef_1_percent
         );
     }
 }

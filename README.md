@@ -15,8 +15,8 @@
 
 기존 바이오 AI는 고가의 GPU 클러스터와 막대한 전력을 소모하며, 연산을 위해 메모리(RAM/HBM)에 암호를 푸는 순간 환자 유전정보와 제약사 신약 후보 물질 IP가 평문으로 노출됩니다. **`bio-cipher-taegeuk-zeromul`**은 이 문제를 구조적으로 해결합니다.
 
-1. **평문 노출 0바이트 (`Zero-Plaintext RAM` 컨피덴셜 연산)**
-   * VCF/FASTA 유전체와 SMILES 분자 지문이 **9배 압축·암호화된 128비트 블록(`72 Trits`)** 상태로 메모리에 상주하며, 레지스터 내부에서 0-클럭 인라인 역확산되어 즉시 연산됩니다.
+1. **양방향 평문 노출 0바이트 (`Dual-Ciphertext Zero-Plaintext RAM` 컨피덴셜 연산)**
+   * VCF/FASTA 유전체, SMILES 분자 지문뿐만 아니라 **제약사의 독점 표적 가중치까지 9배 압축·암호화된 128비트 블록(`72 Trits`)** 상태로 메모리에 상주하며, 레지스터 내부에서 양쪽 암호문을 동시 인라인 복호화(`dual_ciphertext_dot_product`)하여 즉시 연산합니다.
    * 연산 완료 즉시 `write_volatile` 기반 `Zeroize`로 메모리를 물리적 `0`으로 완전 소거합니다.
 2. **곱셈기 0% (`Zero-MUL`) & Apple M5 Ultra UMA Zero-Copy 초당 16.82억 분자 처리**
    * 곱셈기와 나눗셈기를 100% 배제한 상수 시간 비트 연산만으로 **36코어 CPU 진화 탐색에서 초당 3,314만 분자**(1,010만 개 `304.77 ms`, 전역 최적해 `252/252` 달성)를 기록했습니다.
@@ -39,33 +39,38 @@
 | **Metal GPU Zero-Copy** | `5,000,000` molecules × `3` targets (`StorageModeShared`) | **`3.03 ms`** (**`1.652 Billion molecules/sec`**, **`713.51 GOPS`**) |
 | **Full Evolution Search** | `100,000` molecules × `100` gens (**10.1M** searched, 36-Core) | **`304.77 ms`** (**`33.14M molecules/sec`**, Global Optimum **`252/252`**) |
 | **Toxicity Correction** | 8 super-symbol local polarity inversion (`19,682 - x_sym`) | **On-Target `12 → 60` (5.0x)**, **Off-Target `36 → -108`**, **ADMET/SA `-12 → 84`** |
-| **Real SMILES Screening** | EGFR Inhibitors vs. Toxic/Inactive Controls | **1st Gefitinib (`73`)**, **2nd Erlotinib (`60`)**, **5th Cardiotoxic hERG (`-8`)** |
-| **De Novo SMILES Design** | Zero-MUL reverse-design from scratch (EGFR target) | **`c1ncnc2cc(OCC)c(OCC)cc12Nc3ccc(F)c(Cl)c3`** (**Score `108`**) |
+| **Real SMILES Screening** | ECFP4 + 16-Alert Filter (Approved vs. Toxic Controls) | **1st Erlotinib (`72`)**, **2nd Gefitinib (`66`)**, **5th hERG Toxic (`-43`)** |
+| **34-Compound Calibration** | 18 Gen 1–4 Actives vs. 16 Toxic/PAINS Decoys | **100% Rank Separation** (Actives 1st–18th `+48.06` vs. Decoys 19th–34th `-15.25`) |
+| **Official DUD-E EGFR** | **`35,592` compounds** (`542` actives + `35,050` decoys) | **`1.35 ms`** (`0` Bytes RAM plaintext), **AUROC `0.7689`**, **EF1% `8.30x`** |
+| **De Novo SMILES Design** | Pareto-optimal reverse-design from scratch (EGFR) | **`COCCOc1cc2ncnc(Nc4ccc(F)c(Cl)c4)c2cc1OCCOC`** (**Score `125`**, On-Target `92`) |
+| **3D Crystal Pocket Filter** | RCSB **`1M17.cif`** (`2,511` atoms → `68` pocket atoms, `2.25` boundary) | **3D Score `576`** (**270 valid contacts, 0 steric clashes**), `.csv`/`.sdf` exported |
 | **IP Precedence Proof** | 512-bit Sponge Hash → 17-char AiJungEum PUA round-trip | **100% lossless restoration** (`256-bit Hex` exact match) |
 
 ---
 
 ## Quick Start
 
-### 1. Run Full End-to-End Pipeline
+### 1. Run Full End-to-End Pipeline (with CLI Options)
 ```bash
+# Default built-in pipeline + .csv / .sdf audit report generation
 cargo run --release
+
+# Custom VCF + 3D Crystal Structure (.pdb / .cif) + Report Prefix
+cargo run --release -- --vcf testdata/cohort_100k.vcf --pdb testdata/1m17.cif --out testdata/custom_egfr --pop 50000 --gen 100 --top 10
 ```
 
-### 2. Run All Verification & Heterogeneous Benchmarks (`cargo test`)
+### 2. Run Verification & Standardized Benchmarks (`cargo test`)
 ```bash
-# Run all unit, scalability (10.1M), SMILES, wgpu, and Metal UMA Zero-Copy tests
+# Run all 10 unit, scalability (10.1M), Dual-Ciphertext, and Metal UMA Zero-Copy tests
 cargo test --release -- --nocapture
+
+# Run Official DUD-E EGFR (35,592 compounds) & 34-Compound Multi-Mode Separation tests
+cargo test --release egfr -- --nocapture
 
 # Run Apple Silicon UMA Zero-Copy 1.68B mols/sec benchmark specifically
 cargo test --release test_apple_silicon_uma_zerocopy -- --nocapture
 ```
 
-### 3. (Optional) Generate Large-Scale VCF/FASTA Test Data
-```bash
-python3 generate_bio_testdata.py
-cargo run --release -- testdata/cohort_100k.vcf
-```
 
 ---
 
@@ -79,4 +84,10 @@ cargo run --release -- testdata/cohort_100k.vcf
 * `accel_simd_gpu.rs` — Cross-platform 4-lane `u32x4` SIMD & `wgpu` (WGSL) compute shader backend
 * `metal_zerocopy.rs` — macOS Apple Silicon Unified Memory (`StorageModeShared`) Zero-Copy Metal + CPU hybrid engine
 * `sponge.rs` & `aje_pua.rs` — 512-bit Taegeuk Dual-Radix Sponge hash & 17-character lossless AiJungEum PUA codec
+* `smiles_mapper.rs` — ECFP4 circular fingerprint folding (`72 Trits`), binding-mode-separated multi-pharmacophore profiles (`Gen1`–`Gen4`), & reaction-based valid SMILES assembler
+* `pdb_pocket.rs` — Dependency-free `.pdb` / `.cif` (`PDBx/mmCIF`) 3D structure parser & shift-based `2.25 (9/4)` floor-boundary steric clash filter
+* `dude_benchmark.rs` — Official DUD-E / MoleculeNet virtual screening evaluator (`AUROC`, `EF1%`, `EF5%`)
+* `report_export.rs` — Standard medicinal chemistry V2000 `.sdf` & UTF-8 `.csv` audit trail exporter with 17-char PUA IP signatures
+* `cli.rs` — Zero-dependency command-line interface (`--vcf`, `--fasta`, `--pdb`, `--out`, `--pop`, `--gen`, `--top`)
+
 

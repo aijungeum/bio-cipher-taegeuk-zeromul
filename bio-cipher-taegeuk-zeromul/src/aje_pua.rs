@@ -1,4 +1,4 @@
-// AiJungEum: https://github.com/aijungeum/font-aijungeum
+// AiJungEum Font: https://github.com/aijungeum/font-aijungeum
 
 pub const PUA_A_START: u32 = 0xF0000;
 pub const PUA_A_LIMIT: u32 = 0xF7FFF;

@@ -66,6 +66,46 @@ impl TaegeukBlock128 {
         acc
     }
 
+    /// [보강] 양방향 컨피덴셜(Dual-Ciphertext) 무곱셈 내적
+    /// - 데이터 블록(`self`)과 표적 가중치 블록(`enc_weights`) 모두 암호문 상태로 입력받아
+    ///   RAM에 평문 노출 없이 레지스터 내부에서 동시 인라인 복호화 및 무곱셈 내적 수행
+    #[inline(always)]
+    pub fn dual_ciphertext_dot_product(
+        &self,
+        enc_weights: &TaegeukBlock128,
+        data_key: u128,
+        weight_key: u128,
+    ) -> i32 {
+        let data_rho = ((self.word >> 127) & 1) as u32;
+        let weight_rho = ((enc_weights.word >> 127) & 1) as u32;
+        let combined_rho = data_rho ^ weight_rho;
+
+        let plain_data = decrypt_120_inline(self.word, data_key);
+        let plain_weight = decrypt_120_inline(enc_weights.word, weight_key);
+        let mut acc: i32 = 0;
+
+        for blk in 0..8 {
+            let shift = blk * 15;
+            let d_b27 = unpack_15bit_csd(((plain_data >> shift) & 0x7FFF) as u32);
+            let w_b27 = unpack_15bit_csd(((plain_weight >> shift) & 0x7FFF) as u32);
+
+            for i in 0..3 {
+                let d_digits = decode_base27_digits(d_b27[i]);
+                let w_digits = decode_base27_digits(w_b27[i]);
+                for j in 0..3 {
+                    let d = d_digits[j];
+                    let w = w_digits[j];
+                    // 둘 중 하나라도 0(트릿 1)이면 결과는 0, 둘 다 0이 아닐 때만 부호 결정 (곱셈기 0개)
+                    if d != 1 && w != 1 {
+                        let neg = ((d == 0) as u32) ^ ((w == 0) as u32) ^ combined_rho;
+                        acc += if neg == 1 { -1 } else { 1 };
+                    }
+                }
+            }
+        }
+        acc
+    }
+
     pub fn flip_polarity_mode(&mut self) {
         self.word ^= 1u128 << 127;
     }
