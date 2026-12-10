@@ -1,4 +1,7 @@
 .DS_Store
+*.txt
+*.zip
+
 target/
 testdata/
 __pycache__/
